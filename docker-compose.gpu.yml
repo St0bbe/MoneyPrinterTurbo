@@ -8,12 +8,19 @@
 #
 # This file overrides the default docker-compose.yml to:
 #   - Build with Dockerfile.gpu (NVIDIA CUDA base image)
-#   - Attach GPU device to the api service
+#   - Attach GPU device to both WebUI and API services
 services:
   webui:
     build:
       context: .
       dockerfile: Dockerfile.gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
   api:
     build:
       context: .

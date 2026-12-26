@@ -1,6 +1,6 @@
 import warnings
 from enum import Enum
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
 import pydantic
 from pydantic import BaseModel, Field
@@ -18,6 +18,7 @@ warnings.filterwarnings(
 class VideoConcatMode(str, Enum):
     random = "random"
     sequential = "sequential"
+    scene = "scene"
 
 
 class VideoTransitionMode(str, Enum):
@@ -72,14 +73,14 @@ class VideoParams(BaseModel):
 
     video_subject: str
     video_script: str = ""  # Script used to generate the video
-    video_terms: Optional[str | list] = None  # Keywords used to generate the video
-    video_aspect: Optional[VideoAspect] = VideoAspect.portrait.value
-    video_concat_mode: Optional[VideoConcatMode] = VideoConcatMode.random.value
+    video_terms: Optional[str | list[str]] = None  # Keywords used to generate the video
+    video_aspect: VideoAspect = VideoAspect.portrait
+    video_concat_mode: VideoConcatMode = VideoConcatMode.random
     video_transition_mode: Optional[VideoTransitionMode] = None
-    video_clip_duration: Optional[int] = 5
-    video_count: Optional[int] = 1
+    video_clip_duration: int = Field(default=5, ge=1, le=300)
+    video_count: int = Field(default=1, ge=1, le=10)
 
-    video_source: Optional[str] = "pexels"
+    video_source: Literal["pexels", "pixabay", "local"] = "pexels"
     video_materials: Optional[List[MaterialInfo]] = (
         None  # Materials used to generate the video
     )
@@ -89,7 +90,7 @@ class VideoParams(BaseModel):
 
     voice_name: Optional[str] = ""
     voice_volume: Optional[float] = 1.0
-    voice_rate: Optional[float] = 1.0
+    voice_rate: float = Field(default=1.0, gt=0, le=3)
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
@@ -105,7 +106,7 @@ class VideoParams(BaseModel):
     font_size: int = 60
     stroke_color: Optional[str] = "#000000"
     stroke_width: float = 1.5
-    n_threads: Optional[int] = 2
+    n_threads: int = Field(default=2, ge=1, le=64)
     paragraph_number: int = Field(default=1, ge=1, le=10)
     video_script_prompt: str = Field(default="", max_length=2000)
     custom_system_prompt: str = Field(default="", max_length=8000)
@@ -116,7 +117,7 @@ class SubtitleRequest(BaseModel):
     video_language: Optional[str] = ""
     voice_name: Optional[str] = "zh-CN-XiaoxiaoNeural-Female"
     voice_volume: Optional[float] = 1.0
-    voice_rate: Optional[float] = 1.2
+    voice_rate: float = Field(default=1.2, gt=0, le=3)
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
@@ -129,7 +130,7 @@ class SubtitleRequest(BaseModel):
     stroke_color: Optional[str] = "#000000"
     stroke_width: float = 1.5
     video_source: Optional[str] = "local"
-    subtitle_enabled: Optional[str] = "true"
+    subtitle_enabled: bool = True
 
 
 class AudioRequest(BaseModel):
@@ -137,7 +138,7 @@ class AudioRequest(BaseModel):
     video_language: Optional[str] = ""
     voice_name: Optional[str] = "zh-CN-XiaoxiaoNeural-Female"
     voice_volume: Optional[float] = 1.0
-    voice_rate: Optional[float] = 1.2
+    voice_rate: float = Field(default=1.2, gt=0, le=3)
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2

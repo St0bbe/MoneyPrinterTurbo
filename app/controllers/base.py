@@ -1,4 +1,5 @@
 from uuid import uuid4
+from hmac import compare_digest
 
 from fastapi import Request
 
@@ -19,13 +20,13 @@ def get_api_key(request: Request):
 
 
 def verify_token(request: Request):
-    token = get_api_key(request)
-    if token != config.app.get("api_key", ""):
-        request_id = get_task_id(request)
-        request_url = request.url
-        user_agent = request.headers.get("user-agent")
+    expected = str(config.app.get("api_key") or "")
+    if not expected:
+        return
+    token = get_api_key(request) or ""
+    if not compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise HttpException(
-            task_id=request_id,
+            task_id=get_task_id(request),
             status_code=401,
-            message=f"invalid token: {request_url}, {user_agent}",
+            message="invalid API key",
         )

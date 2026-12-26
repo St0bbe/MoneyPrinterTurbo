@@ -748,6 +748,30 @@ Please note that you must use English for generating video search terms; Chinese
     return search_terms
 
 
+
+def generate_scene_queries(video_subject, video_script, scenes):
+    """Generate ordered, concrete stock footage searches in one LLM request."""
+    from app.services.scenes import parse_queries
+
+    lines = "\n".join(f"{i+1}. {scene.text}" for i, scene in enumerate(scenes))
+    prompt = (
+        "You are selecting stock VIDEO footage for a narrated story. "
+        "For EVERY numbered narration segment, write two short English search queries "
+        "(2-5 words): a specific visible subject/action, then a simpler related alternative. "
+        "Match the literal place, object or action being narrated; preserve the story context. "
+        "Do not introduce unrelated locations, metaphors, or abstract themes. "
+        "Return only a JSON array of arrays of strings, in the exact order of the segments. "
+        'Example: [["dark basement stairs", "wooden staircase"], ["rusty door latch", "old door"]]. '
+        f"Return exactly {len(scenes)} entries.\n"
+        f"Story subject: {video_subject}\nStory: {video_script}\nSegments:\n{lines}"
+    )
+    for attempt in range(2):
+        try:
+            return parse_queries(_generate_response(prompt), len(scenes))
+        except (ValueError, TypeError) as exc:
+            logger.warning(f"Invalid scene search response (attempt {attempt+1}): {exc}")
+    raise ValueError("Could not generate ordered scene searches; try a shorter script.")
+
 # =============================================================================
 # Social publishing metadata
 #

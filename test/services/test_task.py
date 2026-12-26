@@ -46,48 +46,61 @@ class TestTaskService(unittest.TestCase):
         )
     
     def test_task_local_materials(self):
-        task_id = "00000000-0000-0000-0000-000000000000"
-        video_materials=[]
-        for i in range(1, 4):
-            video_materials.append(MaterialInfo(
-                provider="local",
-                url=os.path.join(resources_dir, f"{i}.png"),
-                duration=0
-            ))
+        # Exercise the complete offline render with a synthetic image and silent WAV.
+        import tempfile
+        import wave
+        from uuid import uuid4
+        from PIL import Image
+        from moviepy import VideoFileClip
+        from app.models import const
+        from app.models.schema import VideoAspect
+        from app.utils import utils
 
-        params = VideoParams(
-            video_subject="金钱的作用",
-            video_script="金钱不仅是交换媒介，更是社会资源的分配工具。它能满足基本生存需求，如食物和住房，也能提供教育、医疗等提升生活品质的机会。拥有足够的金钱意味着更多选择权，比如职业自由或创业可能。但金钱的作用也有边界，它无法直接购买幸福、健康或真诚的人际关系。过度追逐财富可能导致价值观扭曲，忽视精神层面的需求。理想的状态是理性看待金钱，将其作为实现目标的工具而非终极目的。",
-            video_terms="money importance, wealth and society, financial freedom, money and happiness, role of money",
-            video_aspect="9:16",
-            video_concat_mode="random",
-            video_transition_mode="None",
-            video_clip_duration=3,
-            video_count=1,
-            video_source="local",
-            video_materials=video_materials,
-            video_language="",
-            voice_name="zh-CN-XiaoxiaoNeural-Female",
-            voice_volume=1.0,
-            voice_rate=1.0,
-            bgm_type="random",
-            bgm_file="",
-            bgm_volume=0.2,
-            subtitle_enabled=True,
-            subtitle_position="bottom",
-            custom_position=70.0,
-            font_name="MicrosoftYaHeiBold.ttc",
-            text_fore_color="#FFFFFF",
-            text_background_color=True,
-            font_size=60,
-            stroke_color="#000000",
-            stroke_width=1.5,
-            n_threads=2,
-            paragraph_number=1
-        )
-        result = tm.start(task_id=task_id, params=params)
-        print(result)
-    
+        task_id = str(uuid4())
+        with tempfile.TemporaryDirectory(dir=utils.storage_dir(create=True)) as root:
+            image_path = os.path.join(root, "image.png")
+            audio_path = os.path.join(root, "narration.wav")
+            Image.new("RGB", (480, 480), (25, 90, 160)).save(image_path)
+            with wave.open(audio_path, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(b"\0" * 16000 * 2)
+            params = VideoParams(
+                video_subject="Offline smoke test",
+                video_script="Local test.",
+                video_source="local",
+                video_materials=[MaterialInfo(provider="local", url=image_path)],
+                custom_audio_file=audio_path,
+                video_clip_duration=2,
+                video_count=1,
+                subtitle_enabled=False,
+                bgm_type="none",
+                bgm_file="",
+            )
+            # Only use the temporary directory for local input paths. No external
+            # providers, API credentials, music, or posting are required.
+            original_storage_dir = utils.storage_dir
+            def test_storage_dir(sub_dir="", create=False):
+                if sub_dir in ("local_videos", "local_audio"):
+                    return root
+                return original_storage_dir(sub_dir, create)
+
+            try:
+                with patch.object(utils, "storage_dir", side_effect=test_storage_dir), \
+                     patch.object(VideoAspect, "to_resolution", return_value=(480, 480)), \
+                     patch.object(tm.upload_post.upload_post_service, "is_configured", return_value=False):
+                    result = tm.start(task_id, params)
+                self.assertIsNotNone(result)
+                self.assertEqual(tm.sm.state.get_task(task_id)["state"], const.TASK_STATE_COMPLETE)
+                with VideoFileClip(result["videos"][0]) as clip:
+                    self.assertAlmostEqual(clip.duration, 1, delta=0.15)
+                    self.assertEqual(tuple(clip.size), (480, 480))
+            finally:
+                import shutil
+                tm.sm.state.delete_task(task_id)
+                shutil.rmtree(utils.task_dir(task_id), ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

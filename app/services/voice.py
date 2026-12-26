@@ -176,7 +176,7 @@ def parse_voice_name(name: str):
     # zh-CN-XiaoyiNeural-Female
     # zh-CN-YunxiNeural-Male
     # zh-CN-XiaoxiaoMultilingualNeural-V2-Female
-    name = name.replace("-Female", "").replace("-Male", "").strip()
+    name = (name or "").replace("-Female", "").replace("-Male", "").strip()
     return name
 
 
@@ -911,6 +911,7 @@ def gemini_tts(
             return None
         
         # 导出为MP3格式
+        ensure_file_path_exists(voice_file)
         audio_segment.export(voice_file, format="mp3")
         
         logger.info(f"completed, output file: {voice_file}")
@@ -1323,7 +1324,7 @@ def get_audio_duration(target: Union[str, SubMaker]) -> float:
     """
     if isinstance(target, SubMaker):
         return _get_audio_duration_from_submaker(target)
-    elif isinstance(target, str) and target.endswith(".mp3"):
+    elif isinstance(target, str) and os.path.splitext(target)[1].lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}:
         return _get_audio_duration_from_mp3(target)
     else:
         logger.error(f"Invalid target type: {type(target)}")

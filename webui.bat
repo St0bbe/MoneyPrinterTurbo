@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0" || exit /b 1
 set "CURRENT_DIR=%CD%"
 echo ***** Current directory: %CURRENT_DIR% *****
 set "PYTHONPATH=%CURRENT_DIR%"

@@ -4,7 +4,7 @@ from typing import Dict
 import redis
 
 from app.controllers.manager.base_manager import TaskManager
-from app.models.schema import VideoParams
+from app.models.schema import AudioRequest, SubtitleRequest, TaskVideoRequest, VideoParams
 from app.services import task as tm
 
 FUNC_MAP = {
@@ -27,14 +27,14 @@ class RedisTaskManager(TaskManager):
         return "task_queue"
 
     def enqueue(self, task: Dict):
-        task_with_serializable_params = task.copy()
+        task_with_serializable_params = {**task, "kwargs": dict(task["kwargs"])}
 
         if "params" in task["kwargs"] and isinstance(
-            task["kwargs"]["params"], VideoParams
+            task["kwargs"]["params"], (VideoParams, AudioRequest, SubtitleRequest)
         ):
             task_with_serializable_params["kwargs"]["params"] = task["kwargs"][
                 "params"
-            ].dict()
+            ].model_dump(mode="json")
 
         # 将函数对象转换为其名称
         task_with_serializable_params["func"] = task["func"].__name__
@@ -50,8 +50,12 @@ class RedisTaskManager(TaskManager):
             if "params" in task_info["kwargs"] and isinstance(
                 task_info["kwargs"]["params"], dict
             ):
-                task_info["kwargs"]["params"] = VideoParams(
-                    **task_info["kwargs"]["params"]
+                stop_at = task_info["kwargs"].get("stop_at", "video")
+                model = {"audio": AudioRequest, "subtitle": SubtitleRequest}.get(
+                    stop_at, TaskVideoRequest
+                )
+                task_info["kwargs"]["params"] = model.model_validate(
+                    task_info["kwargs"]["params"]
                 )
 
             return task_info

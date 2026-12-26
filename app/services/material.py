@@ -1,6 +1,7 @@
 import os
 import random
 import threading
+import tempfile
 from typing import List
 from urllib.parse import urlencode
 
@@ -38,8 +39,7 @@ def get_api_key(cfg_key: str):
     api_keys = config.app.get(cfg_key)
     if not api_keys:
         raise ValueError(
-            f"\n\n##### {cfg_key} is not set #####\n\nPlease set it in the config.toml file: {config.config_file}\n\n"
-            f"{utils.to_json(config.app)}"
+            f"{cfg_key} is not set. Please configure it in config.toml."
         )
 
     # if only one key is provided, return it
@@ -48,8 +48,9 @@ def get_api_key(cfg_key: str):
 
     global _api_key_counter
     with _api_key_lock:
+        key = api_keys[_api_key_counter % len(api_keys)]
         _api_key_counter += 1
-        return api_keys[_api_key_counter % len(api_keys)]
+        return key
 
 
 def search_videos_pexels(
@@ -68,7 +69,7 @@ def search_videos_pexels(
     # Build URL
     params = {"query": search_term, "per_page": 20, "orientation": video_orientation}
     query_url = f"https://api.pexels.com/videos/search?{urlencode(params)}"
-    logger.info(f"searching videos: {query_url}, with proxies: {config.proxy}")
+    logger.info(f"searching videos for: {search_term}")
 
     try:
         r = requests.get(
@@ -81,7 +82,7 @@ def search_videos_pexels(
         response = r.json()
         video_items = []
         if "videos" not in response:
-            logger.error(f"search videos failed: {response}")
+            logger.error("search videos failed: unexpected provider response")
             return video_items
         videos = response["videos"]
         # loop through each video in the result
@@ -91,20 +92,22 @@ def search_videos_pexels(
             if duration < minimum_duration:
                 continue
             video_files = v["video_files"]
-            # loop through each url to determine the best quality
-            for video in video_files:
-                w = int(video["width"])
-                h = int(video["height"])
-                if w == video_width and h == video_height:
-                    item = MaterialInfo()
-                    item.provider = "pexels"
-                    item.url = video["link"]
-                    item.duration = duration
-                    video_items.append(item)
-                    break
+            # Prefer the requested resolution, but keep compatible HD/SD
+            # material when a provider does not have that exact encoding.
+            candidates = [
+                video for video in video_files
+                if video.get("link") and min(int(video.get("width") or 0), int(video.get("height") or 0)) >= 480
+            ]
+            if candidates:
+                target_ratio = video_width / video_height
+                selected = min(candidates, key=lambda v: (
+                    abs(int(v["width"]) / int(v["height"]) - target_ratio),
+                    abs(int(v["width"]) * int(v["height"]) - video_width * video_height),
+                ))
+                video_items.append(MaterialInfo(provider="pexels", url=selected["link"], duration=duration))
         return video_items
     except Exception as e:
-        logger.error(f"search videos failed: {str(e)}")
+        logger.error(f"search videos failed: {type(e).__name__}")
 
     return []
 
@@ -127,7 +130,7 @@ def search_videos_pixabay(
         "key": api_key,
     }
     query_url = f"https://pixabay.com/api/videos/?{urlencode(params)}"
-    logger.info(f"searching videos: {query_url}, with proxies: {config.proxy}")
+    logger.info(f"searching videos for: {search_term}")
 
     try:
         r = requests.get(
@@ -136,31 +139,36 @@ def search_videos_pixabay(
         response = r.json()
         video_items = []
         if "hits" not in response:
-            logger.error(f"search videos failed: {response}")
+            logger.error("search videos failed: unexpected provider response")
             return video_items
         videos = response["hits"]
-        # loop through each video in the result
+        target_ratio = video_width / video_height
+        ranked = []
         for v in videos:
             duration = v["duration"]
-            # check if video has desired minimum duration
             if duration < minimum_duration:
                 continue
-            video_files = v["videos"]
-            # loop through each url to determine the best quality
-            for video_type in video_files:
-                video = video_files[video_type]
-                w = int(video["width"])
-                # h = int(video["height"])
-                if w >= video_width:
-                    item = MaterialInfo()
-                    item.provider = "pixabay"
-                    item.url = video["url"]
-                    item.duration = duration
-                    video_items.append(item)
-                    break
+            candidates = [
+                item for item in v["videos"].values()
+                if item.get("url") and min(int(item.get("width") or 0), int(item.get("height") or 0)) >= 360
+            ]
+            if not candidates:
+                continue
+            selected = min(candidates, key=lambda item: (
+                abs(int(item["width"]) / int(item["height"]) - target_ratio),
+                abs(int(item["width"]) * int(item["height"]) - video_width * video_height),
+            ))
+            ratio = int(selected["width"]) / int(selected["height"])
+            ranked.append((abs(ratio - target_ratio), MaterialInfo(
+                provider="pixabay", url=selected["url"], duration=duration
+            )))
+        # Prefer vertical footage among the provider's most relevant search results.
+        # Keep relevance order within each orientation class.
+        ranked = sorted(enumerate(ranked), key=lambda entry: (entry[0] // 8, entry[1][0] > 0.15))
+        video_items = [item for _, (_, item) in ranked]
         return video_items
     except Exception as e:
-        logger.error(f"search videos failed: {str(e)}")
+        logger.error(f"search videos failed: {type(e).__name__}")
 
     return []
 
@@ -169,8 +177,7 @@ def save_video(video_url: str, save_dir: str = "") -> str:
     if not save_dir:
         save_dir = utils.storage_dir("cache_videos")
 
-    if not os.path.exists(save_dir):
-        os.makedirs(save_dir)
+    os.makedirs(save_dir, exist_ok=True)
 
     url_without_query = video_url.split("?")[0]
     url_hash = utils.md5(url_without_query)
@@ -186,43 +193,36 @@ def save_video(video_url: str, save_dir: str = "") -> str:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
     }
 
-    # if video does not exist, download it
-    with open(video_path, "wb") as f:
-        f.write(
-            requests.get(
+    # Download to a unique temporary file; another worker must never see a partial
+    # or invalid response as a cache hit.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=save_dir, suffix=".mp4", delete=False) as f:
+            temp_path = f.name
+            with requests.get(
                 video_url,
                 headers=headers,
                 proxies=config.proxy,
                 verify=_get_tls_verify(),
                 timeout=(60, 240),
-            ).content
-        )
+                stream=True,
+            ) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
 
-    if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
-        clip = None
-        try:
-            clip = VideoFileClip(video_path)
-            duration = clip.duration
-            fps = clip.fps
-            if duration > 0 and fps > 0:
-                return video_path
-        except Exception as e:
-            logger.warning(f"invalid video file: {video_path} => {str(e)}")
-            try:
-                os.remove(video_path)
-            except Exception as remove_error:
-                logger.warning(
-                    f"failed to remove invalid video file: {video_path}, error: {str(remove_error)}"
-                )
-        finally:
-            if clip is not None:
-                try:
-                    clip.close()
-                except Exception as close_error:
-                    logger.warning(
-                        f"failed to close video clip: {video_path}, error: {str(close_error)}"
-                    )
-    return ""
+        with VideoFileClip(temp_path) as clip:
+            if not clip.duration or clip.duration <= 0 or not clip.fps or clip.fps <= 0:
+                return ""
+        os.replace(temp_path, video_path)
+        return video_path
+    except Exception as exc:
+        logger.warning(f"video download/validation failed: {type(exc).__name__}")
+        return ""
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 def download_videos(
@@ -273,7 +273,7 @@ def download_videos(
     total_duration = 0.0
     for item in valid_video_items:
         try:
-            logger.info(f"downloading video: {item.url}")
+            logger.info("downloading video material")
             saved_video_path = save_video(
                 video_url=item.url, save_dir=material_directory
             )
@@ -282,15 +282,50 @@ def download_videos(
                 video_paths.append(saved_video_path)
                 seconds = min(max_clip_duration, item.duration)
                 total_duration += seconds
-                if total_duration > audio_duration:
+                if total_duration >= audio_duration:
                     logger.info(
                         f"total duration of downloaded videos: {total_duration} seconds, skip downloading more"
                     )
                     break
         except Exception as e:
-            logger.error(f"failed to download video: {utils.to_json(item)} => {str(e)}")
+            logger.error(f"failed to download video: {type(e).__name__}")
     logger.success(f"downloaded {len(video_paths)} videos")
     return video_paths
+
+
+def download_scene_videos(task_id, scene_queries, source, video_aspect):
+    """Select exactly one related clip per scene, preserving narration order."""
+    search = search_videos_pixabay if source == "pixabay" else search_videos_pexels
+    directory = config.app.get("material_directory", "").strip()
+    if directory == "task":
+        directory = utils.task_dir(task_id)
+    elif directory and not os.path.isdir(directory):
+        directory = ""
+    existing = {}
+    paths = []
+    used = set()
+    for index, queries in enumerate(scene_queries, 1):
+        selected = None
+        for query in queries:
+            if query not in existing:
+                existing[query] = search(query, 1, video_aspect)
+            candidates = sorted(existing[query], key=lambda item: item.url in used)
+            for candidate in candidates[:5]:
+                try:
+                    selected = save_video(candidate.url, save_dir=directory)
+                except Exception as exc:
+                    logger.warning(f"Scene {index}: material download failed: {type(exc).__name__}")
+                    continue
+                if selected:
+                    used.add(candidate.url)
+                    break
+            if selected:
+                break
+        if not selected:
+            raise ValueError(f"No stock footage for scene {index}: {queries}. Try different search terms or local footage.")
+        paths.append(selected)
+        logger.info(f"Scene {index} / {len(scene_queries)}: {query}")
+    return paths
 
 
 if __name__ == "__main__":
