@@ -142,25 +142,30 @@ def search_videos_pixabay(
             logger.error("search videos failed: unexpected provider response")
             return video_items
         videos = response["hits"]
-        # loop through each video in the result
+        target_ratio = video_width / video_height
+        ranked = []
         for v in videos:
             duration = v["duration"]
-            # check if video has desired minimum duration
             if duration < minimum_duration:
                 continue
-            video_files = v["videos"]
-            # loop through each url to determine the best quality
-            for video_type in video_files:
-                video = video_files[video_type]
-                w = int(video["width"])
-                # h = int(video["height"])
-                if w >= video_width:
-                    item = MaterialInfo()
-                    item.provider = "pixabay"
-                    item.url = video["url"]
-                    item.duration = duration
-                    video_items.append(item)
-                    break
+            candidates = [
+                item for item in v["videos"].values()
+                if item.get("url") and min(int(item.get("width") or 0), int(item.get("height") or 0)) >= 360
+            ]
+            if not candidates:
+                continue
+            selected = min(candidates, key=lambda item: (
+                abs(int(item["width"]) / int(item["height"]) - target_ratio),
+                abs(int(item["width"]) * int(item["height"]) - video_width * video_height),
+            ))
+            ratio = int(selected["width"]) / int(selected["height"])
+            ranked.append((abs(ratio - target_ratio), MaterialInfo(
+                provider="pixabay", url=selected["url"], duration=duration
+            )))
+        # Prefer vertical footage among the provider's most relevant search results.
+        # Keep relevance order within each orientation class.
+        ranked = sorted(enumerate(ranked), key=lambda entry: (entry[0] // 8, entry[1][0] > 0.15))
+        video_items = [item for _, (_, item) in ranked]
         return video_items
     except Exception as e:
         logger.error(f"search videos failed: {type(e).__name__}")
@@ -286,6 +291,41 @@ def download_videos(
             logger.error(f"failed to download video: {type(e).__name__}")
     logger.success(f"downloaded {len(video_paths)} videos")
     return video_paths
+
+
+def download_scene_videos(task_id, scene_queries, source, video_aspect):
+    """Select exactly one related clip per scene, preserving narration order."""
+    search = search_videos_pixabay if source == "pixabay" else search_videos_pexels
+    directory = config.app.get("material_directory", "").strip()
+    if directory == "task":
+        directory = utils.task_dir(task_id)
+    elif directory and not os.path.isdir(directory):
+        directory = ""
+    existing = {}
+    paths = []
+    used = set()
+    for index, queries in enumerate(scene_queries, 1):
+        selected = None
+        for query in queries:
+            if query not in existing:
+                existing[query] = search(query, 1, video_aspect)
+            candidates = sorted(existing[query], key=lambda item: item.url in used)
+            for candidate in candidates[:5]:
+                try:
+                    selected = save_video(candidate.url, save_dir=directory)
+                except Exception as exc:
+                    logger.warning(f"Scene {index}: material download failed: {type(exc).__name__}")
+                    continue
+                if selected:
+                    used.add(candidate.url)
+                    break
+            if selected:
+                break
+        if not selected:
+            raise ValueError(f"No stock footage for scene {index}: {queries}. Try different search terms or local footage.")
+        paths.append(selected)
+        logger.info(f"Scene {index} / {len(scene_queries)}: {query}")
+    return paths
 
 
 if __name__ == "__main__":

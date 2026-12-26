@@ -18,6 +18,7 @@ warnings.filterwarnings(
 class VideoConcatMode(str, Enum):
     random = "random"
     sequential = "sequential"
+    scene = "scene"
 
 
 class VideoTransitionMode(str, Enum):

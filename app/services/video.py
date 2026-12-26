@@ -22,7 +22,7 @@ from moviepy import (
     afx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from app.config import config
 from app.models import const
@@ -509,6 +509,64 @@ def get_bgm_file(bgm_type: str = "random", bgm_file: str = ""):
     return ""
 
 
+def _fit_clip_to_frame(clip, width, height):
+    """Keep the complete original image, centered over a blurred full-frame fill."""
+    if tuple(clip.size) == (width, height):
+        return clip
+
+    if clip.w * height == clip.h * width:
+        return clip.resized(new_size=(width, height))
+
+    def fit(frame):
+        image = Image.fromarray(frame).convert("RGB")
+        small_size = (max(2, width // 8), max(2, height // 8))
+        background = ImageOps.fit(image, small_size, method=Image.Resampling.BILINEAR)
+        background = background.filter(ImageFilter.GaussianBlur(8)).resize(
+            (width, height), Image.Resampling.BILINEAR
+        )
+        foreground = ImageOps.contain(image, (width, height), method=Image.Resampling.BILINEAR)
+        background.paste(foreground, ((width-foreground.width)//2, (height-foreground.height)//2))
+        return np.asarray(background)
+
+    return clip.image_transform(fit)
+
+
+def combine_scene_videos(combined_video_path, video_paths, scene_frames, video_aspect, threads=2):
+    """Render one ordered clip per narration scene, without extending or shuffling it."""
+    if len(video_paths) != len(scene_frames) or not video_paths or any(n <= 0 for n in scene_frames):
+        raise ValueError("Invalid timed scene materials")
+    from app.services.scenes import scene_render_args
+    output_dir = os.path.dirname(combined_video_path) or "."
+    width, height = VideoAspect(video_aspect).to_resolution()
+    clip_files = []
+    try:
+        for index, (source, frames) in enumerate(zip(video_paths, scene_frames)):
+            target = os.path.join(output_dir, f"timed-scene-{index+1}.mp4")
+            clip_files.append(target)
+            codec = _get_effective_video_codec()
+            def render(selected_codec):
+                command = [get_ffmpeg_binary(), *scene_render_args(
+                    source, target, width, height, frames, fps, selected_codec, threads
+                )]
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                if result.returncode:
+                    raise RuntimeError(result.stderr or "Scene rendering failed")
+            try:
+                render(codec)
+            except RuntimeError as exc:
+                if codec == _DEFAULT_VIDEO_CODEC:
+                    raise
+                render(_DEFAULT_VIDEO_CODEC)
+                _disable_runtime_video_codec(codec, str(exc))
+        if len(clip_files) == 1:
+            shutil.copyfile(clip_files[0], combined_video_path)
+        else:
+            concat_video_clips_with_ffmpeg(clip_files, combined_video_path, threads, output_dir)
+        return combined_video_path
+    finally:
+        delete_files(clip_files)
+
+
 def combine_videos(
     combined_video_path: str,
     video_paths: List[str],
@@ -597,28 +655,9 @@ def combine_videos(
                 subclipped_item.start_time, subclipped_item.end_time
             )
             clip_duration = clip.duration
-            # Not all videos are same size, so we need to resize them
             clip_w, clip_h = clip.size
-            if clip_w != video_width or clip_h != video_height:
-                clip_ratio = clip.w / clip.h
-                video_ratio = video_width / video_height
-                logger.debug(f"resizing clip, source: {clip_w}x{clip_h}, ratio: {clip_ratio:.2f}, target: {video_width}x{video_height}, ratio: {video_ratio:.2f}")
-                
-                if clip_ratio == video_ratio:
-                    clip = clip.resized(new_size=(video_width, video_height))
-                else:
-                    if clip_ratio > video_ratio:
-                        scale_factor = video_width / clip_w
-                    else:
-                        scale_factor = video_height / clip_h
+            clip = _fit_clip_to_frame(clip, video_width, video_height)
 
-                    new_width = int(clip_w * scale_factor)
-                    new_height = int(clip_h * scale_factor)
-
-                    background = ColorClip(size=(video_width, video_height), color=(0, 0, 0)).with_duration(clip_duration)
-                    clip_resized = clip.resized(new_size=(new_width, new_height)).with_position("center")
-                    clip = CompositeVideoClip([background, clip_resized])
-                    
             shuffle_side = random.choice(["left", "right", "top", "bottom"])
             if transition_value in (None, VideoTransitionMode.none.value):
                 clip = clip

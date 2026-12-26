@@ -8,7 +8,7 @@ from loguru import logger
 from app.config import config
 from app.models import const
 from app.models.schema import VideoConcatMode, VideoParams
-from app.services import llm, material, subtitle, video, voice, upload_post
+from app.services import llm, material, scenes, subtitle, video, voice, upload_post
 from app.services import state as sm
 from app.utils import file_security, utils
 
@@ -138,7 +138,7 @@ def generate_audio(task_id, params, video_script):
             return None, None, None
         return custom_audio_file, audio_duration, None
 
-def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
+def generate_subtitle(task_id, params, video_script, sub_maker, audio_file, force_timing=False):
     '''
     Generate subtitle for the video script.
     If subtitle generation is disabled or no subtitle maker is provided, it will return an empty string.
@@ -147,7 +147,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         - subtitle_path: path to the generated subtitle file
     '''
     logger.info("\n\n## generating subtitle")
-    if not params.subtitle_enabled or sub_maker is None:
+    if (not params.subtitle_enabled and not force_timing) or sub_maker is None:
         return ""
 
     subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
@@ -215,7 +215,7 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
 
 
 def generate_final_videos(
-    task_id, params, downloaded_videos, audio_file, subtitle_path
+    task_id, params, downloaded_videos, audio_file, subtitle_path, scene_frames=None
 ):
     final_video_paths = []
     combined_video_paths = []
@@ -231,16 +231,21 @@ def generate_final_videos(
             utils.task_dir(task_id), f"combined-{index}.mp4"
         )
         logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
-        video.combine_videos(
-            combined_video_path=combined_video_path,
-            video_paths=downloaded_videos,
-            audio_file=audio_file,
-            video_aspect=params.video_aspect,
-            video_concat_mode=video_concat_mode,
-            video_transition_mode=video_transition_mode,
-            max_clip_duration=params.video_clip_duration,
-            threads=params.n_threads,
-        )
+        if scene_frames:
+            video.combine_scene_videos(
+                combined_video_path, downloaded_videos, scene_frames, params.video_aspect, params.n_threads
+            )
+        else:
+            video.combine_videos(
+                combined_video_path=combined_video_path,
+                video_paths=downloaded_videos,
+                audio_file=audio_file,
+                video_aspect=params.video_aspect,
+                video_concat_mode=video_concat_mode,
+                video_transition_mode=video_transition_mode,
+                max_clip_duration=params.video_clip_duration,
+                threads=params.n_threads,
+            )
 
         _progress += 50 / params.video_count / 2
         sm.state.update_task(task_id, progress=_progress)
@@ -298,9 +303,15 @@ def _start(task_id, params: VideoParams, stop_at: str = "video"):
         )
         return {"script": video_script}
 
+    # Timed scenes use their own queries, generated after narration timing is available.
+    scene_mode = (
+        stop_at in ("video", "materials")
+        and params.video_source in ("pexels", "pixabay")
+        and getattr(params, "video_concat_mode", None) == VideoConcatMode.scene
+    )
     # 2. Generate terms
     video_terms = ""
-    if params.video_source != "local":
+    if params.video_source != "local" and not scene_mode:
         video_terms = generate_terms(task_id, params, video_script)
         if not video_terms:
             sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
@@ -336,9 +347,14 @@ def _start(task_id, params: VideoParams, stop_at: str = "video"):
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
     # 4. Generate subtitle
-    subtitle_path = generate_subtitle(
-        task_id, params, video_script, sub_maker, audio_file
-    )
+    if scene_mode:
+        subtitle_path = generate_subtitle(
+            task_id, params, video_script, sub_maker, audio_file, force_timing=True
+        )
+    else:
+        subtitle_path = generate_subtitle(
+            task_id, params, video_script, sub_maker, audio_file
+        )
 
     if stop_at == "subtitle":
         if not subtitle_path:
@@ -355,9 +371,27 @@ def _start(task_id, params: VideoParams, stop_at: str = "video"):
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
 
     # 5. Get video materials
-    downloaded_videos = get_video_materials(
-        task_id, params, video_terms, audio_duration
-    )
+    scene_frames = None
+    if scene_mode:
+        audio_duration = voice.get_audio_duration(audio_file)
+        plan = scenes.build_scenes(subtitle_path, audio_duration, params.video_clip_duration, video.fps)
+        if not plan:
+            raise ValueError("Scene mode requires timed narration. Use automatic narration or select sequential mode.")
+        queries = llm.generate_scene_queries(params.video_subject, video_script, plan)
+        with open(path.join(utils.task_dir(task_id), "scenes.json"), "w", encoding="utf-8") as f:
+            f.write(utils.to_json([
+                {"start": scene.start_frame / video.fps, "end": scene.end_frame / video.fps,
+                 "text": scene.text, "queries": terms}
+                for scene, terms in zip(plan, queries)
+            ]))
+        downloaded_videos = material.download_scene_videos(
+            task_id, queries, params.video_source, params.video_aspect
+        )
+        scene_frames = [scene.frames for scene in plan]
+    else:
+        downloaded_videos = get_video_materials(
+            task_id, params, video_terms, audio_duration
+        )
     if not downloaded_videos:
         sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
         return
@@ -379,9 +413,14 @@ def _start(task_id, params: VideoParams, stop_at: str = "video"):
         params.video_concat_mode = VideoConcatMode(params.video_concat_mode)
 
     # 6. Generate final videos
-    final_video_paths, combined_video_paths = generate_final_videos(
-        task_id, params, downloaded_videos, audio_file, subtitle_path
-    )
+    if scene_frames:
+        final_video_paths, combined_video_paths = generate_final_videos(
+            task_id, params, downloaded_videos, audio_file, subtitle_path, scene_frames=scene_frames
+        )
+    else:
+        final_video_paths, combined_video_paths = generate_final_videos(
+            task_id, params, downloaded_videos, audio_file, subtitle_path
+        )
 
     if not final_video_paths:
         sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)

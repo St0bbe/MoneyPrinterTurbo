@@ -719,9 +719,11 @@ with middle_panel:
                 accept_multiple_files=True,
             )
 
+        if params.video_source in ("pexels", "pixabay"):
+            video_concat_modes.insert(0, (tr("Narration-synced scenes"), "scene"))
         selected_index = st.selectbox(
             tr("Video Concat Mode"),
-            index=1,
+            index=0 if params.video_source in ("pexels", "pixabay") else 1,
             options=range(
                 len(video_concat_modes)
             ),  # Use the index as the internal option value
@@ -732,6 +734,9 @@ with middle_panel:
         params.video_concat_mode = VideoConcatMode(
             video_concat_modes[selected_index][1]
         )
+
+        if params.video_concat_mode == VideoConcatMode.scene:
+            st.caption(tr("Scene mode help"))
 
         # 视频转场模式
         video_transition_modes = [
@@ -747,6 +752,7 @@ with middle_panel:
             options=range(len(video_transition_modes)),
             format_func=lambda x: video_transition_modes[x][0],
             index=0,
+            disabled=params.video_concat_mode == VideoConcatMode.scene,
         )
         params.video_transition_mode = VideoTransitionMode(
             video_transition_modes[selected_index][1]
@@ -772,7 +778,7 @@ with middle_panel:
         )
         params.video_count = st.selectbox(
             tr("Number of Videos Generated Simultaneously"),
-            options=[1, 2, 3, 4, 5],
+            options=[1] if params.video_concat_mode == VideoConcatMode.scene else [1, 2, 3, 4, 5],
             index=0,
         )
 
