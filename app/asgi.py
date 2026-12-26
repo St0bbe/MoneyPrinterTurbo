@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from app.config import config
+from app.controllers import base
 from app.models.exception import HttpException
 from app.router import root_api_router
 from app.utils import utils
@@ -26,7 +27,9 @@ def validation_exception_handler(request: Request, e: RequestValidationError):
     return JSONResponse(
         status_code=400,
         content=utils.get_response(
-            status=400, data=e.errors(), message="field required"
+            status=400,
+            data=[{k: err[k] for k in ("loc", "msg", "type") if k in err} for err in e.errors()],
+            message="invalid request"
         ),
     )
 
@@ -52,20 +55,35 @@ def get_application() -> FastAPI:
 
 app = get_application()
 
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    path = request.url.path
+    if request.method != "OPTIONS" and (
+        path == "/api/v1" or path.startswith("/api/v1/")
+        or path == "/tasks" or path.startswith("/tasks/")
+    ):
+        try:
+            base.verify_token(request)
+        except HttpException as exc:
+            return exception_handler(request, exc)
+    return await call_next(request)
+
+
 # Configures the CORS middleware for the FastAPI app
 cors_allowed_origins_str = os.getenv("CORS_ALLOWED_ORIGINS", "")
-origins = cors_allowed_origins_str.split(",") if cors_allowed_origins_str else ["*"]
+origins = [origin.strip() for origin in cors_allowed_origins_str.split(",") if origin.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
+    allow_credentials="*" not in origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 task_dir = utils.task_dir()
 app.mount(
-    "/tasks", StaticFiles(directory=task_dir, html=True, follow_symlink=True), name=""
+    "/tasks", StaticFiles(directory=task_dir, html=True, follow_symlink=False), name=""
 )
 
 public_dir = utils.public_dir()

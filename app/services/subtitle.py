@@ -13,7 +13,7 @@ from app.config import config
 from app.utils import utils
 
 model_size = config.whisper.get("model_size", "large-v3")
-device = config.whisper.get("device", "cpu")
+device = config.whisper.get("device", "cpu").lower()
 compute_type = config.whisper.get("compute_type", "int8")
 model = None
 

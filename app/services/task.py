@@ -10,13 +10,15 @@ from app.models import const
 from app.models.schema import VideoConcatMode, VideoParams
 from app.services import llm, material, subtitle, video, voice, upload_post
 from app.services import state as sm
-from app.utils import utils
+from app.utils import file_security, utils
 
 
 def generate_script(task_id, params):
     logger.info("\n\n## generating video script")
     video_script = params.video_script.strip()
     if not video_script:
+        if not getattr(params, "video_subject", ""):
+            raise ValueError("provide a video script or subject")
         video_script = llm.generate_script(
             video_subject=params.video_subject,
             language=params.video_language,
@@ -44,9 +46,9 @@ def generate_terms(task_id, params, video_script):
         )
     else:
         if isinstance(video_terms, str):
-            video_terms = [term.strip() for term in re.split(r"[,，]", video_terms)]
+            video_terms = [term.strip() for term in re.split(r"[,，]", video_terms) if term.strip()]
         elif isinstance(video_terms, list):
-            video_terms = [term.strip() for term in video_terms]
+            video_terms = [term.strip() for term in video_terms if term.strip()]
         else:
             raise ValueError("video_terms must be a string or a list of strings.")
 
@@ -87,17 +89,17 @@ def generate_audio(task_id, params, video_script):
     # /audio 和 /subtitle 请求模型不包含 custom_audio_file，
     # 这里统一做兼容读取，避免直调接口时抛属性错误。
     custom_audio_file = getattr(params, "custom_audio_file", None)
-    if not custom_audio_file or not os.path.exists(custom_audio_file):
-        if custom_audio_file:
-            logger.warning(
-                f"custom audio file not found: {custom_audio_file}, using TTS to generate audio."
-            )
-        else:
-            logger.info("no custom audio file provided, using TTS to generate audio.")
+    if not custom_audio_file:
+        logger.info("no custom audio file provided, using TTS to generate audio.")
         audio_file = path.join(utils.task_dir(task_id), "audio.mp3")
+        voice_name = voice.parse_voice_name(params.voice_name)
+        if not voice_name:
+            language = (params.video_language or "").lower()
+            default_voices = {"pt-br": "pt-BR-FranciscaNeural", "pt-pt": "pt-PT-RaquelNeural", "zh-cn": "zh-CN-XiaoxiaoNeural"}
+            voice_name = default_voices.get(language, "en-US-AriaNeural")
         sub_maker = voice.tts(
             text=video_script,
-            voice_name=voice.parse_voice_name(params.voice_name),
+            voice_name=voice_name,
             voice_rate=params.voice_rate,
             voice_file=audio_file,
         )
@@ -117,7 +119,18 @@ def generate_audio(task_id, params, video_script):
             return None, None, None
         return audio_file, audio_duration, sub_maker
     else:
-        logger.info(f"using custom audio file: {custom_audio_file}")
+        # Only accept audio stored in the project task directory or dedicated local audio directory.
+        for base_dir in (utils.task_dir(), utils.storage_dir("local_audio")):
+            try:
+                custom_audio_file = file_security.resolve_path_within_directory(base_dir, custom_audio_file)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError("custom audio file must exist in storage/tasks or storage/local_audio")
+        if path.splitext(custom_audio_file)[1].lower() not in {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}:
+            raise ValueError("unsupported custom audio extension")
+        logger.info("using custom audio file")
         audio_duration = voice.get_audio_duration(custom_audio_file)
         if audio_duration == 0:
             sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
@@ -152,9 +165,13 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
 
     if subtitle_provider == "whisper" or subtitle_fallback:
         subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
-        logger.info("\n\n## correcting subtitle")
-        subtitle.correct(subtitle_file=subtitle_path, video_script=video_script)
+        if os.path.isfile(subtitle_path):
+            logger.info("\n\n## correcting subtitle")
+            subtitle.correct(subtitle_file=subtitle_path, video_script=video_script)
 
+    if not os.path.isfile(subtitle_path):
+        logger.warning("subtitle generation did not create a file")
+        return ""
     subtitle_lines = subtitle.file_to_subtitles(subtitle_path)
     if not subtitle_lines:
         logger.warning(f"subtitle file is invalid: {subtitle_path}")
@@ -167,7 +184,8 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
         materials = video.preprocess_video(
-            materials=params.video_materials, clip_duration=params.video_clip_duration
+            materials=params.video_materials, clip_duration=params.video_clip_duration,
+            output_dir=utils.task_dir(task_id)
         )
         if not materials:
             sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
@@ -248,6 +266,21 @@ def generate_final_videos(
 
 
 def start(task_id, params: VideoParams, stop_at: str = "video"):
+    """Run a task and ensure unexpected failures become terminal states."""
+    try:
+        return _start(task_id, params, stop_at)
+    except Exception:
+        logger.exception(f"task {task_id} failed")
+        previous = sm.state.get_task(task_id) or {}
+        sm.state.update_task(
+            task_id, state=const.TASK_STATE_FAILED,
+            progress=previous.get("progress", 0),
+            error="Generation failed. Check the server log for details.",
+        )
+        return None
+
+
+def _start(task_id, params: VideoParams, stop_at: str = "video"):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
 
@@ -308,6 +341,9 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     )
 
     if stop_at == "subtitle":
+        if not subtitle_path:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED, error="Subtitle generation failed")
+            return None
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -360,10 +396,14 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     if upload_post.upload_post_service.is_configured() and upload_post.upload_post_service.auto_upload:
         logger.info("\n\n## cross-posting videos to TikTok/Instagram")
         for video_path in final_video_paths:
-            result = upload_post.cross_post_video(
-                video_path=video_path,
-                title=params.video_subject or "Check out this video! #shorts #viral"
-            )
+            try:
+                result = upload_post.cross_post_video(
+                    video_path=video_path,
+                    title=params.video_subject or "Check out this video! #shorts #viral"
+                )
+            except Exception:
+                logger.exception("cross-post failed; keeping the generated video")
+                result = {"success": False, "error": "Upload failed; check server logs"}
             cross_post_results.append(result)
             if result.get('success'):
                 logger.info(f"✅ Cross-posted: {video_path}")

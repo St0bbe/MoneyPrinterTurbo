@@ -39,6 +39,7 @@ def __init_logger():
         level=_lvl,
         format=format_record,
         colorize=True,
+        diagnose=False,
     )
 
     # logger.add(

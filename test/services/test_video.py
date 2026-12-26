@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import types
 from contextlib import redirect_stdout
 from io import StringIO
@@ -72,12 +73,18 @@ class TestSecurityControls(unittest.TestCase):
         并发数用尽后，等待队列必须有硬上限。这里用 max_concurrent_tasks=0
         强制任务进入队列，验证超过 max_queued_tasks 时会拒绝继续入队。
         """
-        manager = InMemoryTaskManager(max_concurrent_tasks=0, max_queued_tasks=1)
+        manager = InMemoryTaskManager(max_concurrent_tasks=1, max_queued_tasks=1)
+        release = threading.Event()
+        finished = threading.Event()
+        try:
+            manager.add_task(lambda: release.wait(5))
+            manager.add_task(finished.set)
+            with self.assertRaises(TaskQueueFullError):
+                manager.add_task(lambda: None)
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(5))
 
-        manager.add_task(lambda: None)
-
-        with self.assertRaises(TaskQueueFullError):
-            manager.add_task(lambda: None)
 
 class TestVideoService(unittest.TestCase):
     def setUp(self):
@@ -432,13 +439,13 @@ class TestVideoService(unittest.TestCase):
             with patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()):
                 # Use empty video_paths to avoid heavy video processing while
                 # still exercising transition mode normalization logic.
-                result = vd.combine_videos(
-                    combined_video_path=combined_video_path,
-                    video_paths=[],
-                    audio_file=audio_file,
-                    video_transition_mode=None,
-                )
-                self.assertEqual(result, combined_video_path)
+                with self.assertRaisesRegex(ValueError, "no valid video clips"):
+                    vd.combine_videos(
+                        combined_video_path=combined_video_path,
+                        video_paths=[],
+                        audio_file=audio_file,
+                        video_transition_mode=None,
+                    )
 
     def test_prioritize_unique_source_clips_uses_each_source_before_reuse(self):
         """

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import base64
 import unittest
 import sys
@@ -61,6 +62,7 @@ class TestVoiceService(unittest.TestCase):
             all(v.startswith(("zh-CN", "en-US")) for v in filtered)
         )
 
+    @unittest.skipUnless(os.getenv("MPT_RUN_LIVE_TESTS") == "1", "live provider test is opt-in")
     def test_siliconflow(self):
         # SiliconFlow 的 API Key 存在 [siliconflow].api_key 中，运行时代码也是从
         # config.siliconflow 读取；这里必须使用同一配置源，避免正确配置凭据时
@@ -95,6 +97,7 @@ class TestVoiceService(unittest.TestCase):
 
         self.loop.run_until_complete(_do())
     
+    @unittest.skipUnless(os.getenv("MPT_RUN_LIVE_TESTS") == "1", "live provider test is opt-in")
     def test_azure_tts_v1(self):
         voice_name = "zh-CN-XiaoyiNeural-Female"
         voice_name = vs.parse_voice_name(voice_name)
@@ -213,6 +216,7 @@ class TestVoiceService(unittest.TestCase):
         self.assertIsNone(sub_maker)
         self.assertLess(elapsed, 2)
 
+    @unittest.skipUnless(os.getenv("MPT_RUN_LIVE_TESTS") == "1", "live provider test is opt-in")
     def test_azure_tts_v2(self):
         if not vs.config.azure.get("speech_key") or not vs.config.azure.get("speech_region"):
             self.skipTest("Azure speech key or region is not configured")

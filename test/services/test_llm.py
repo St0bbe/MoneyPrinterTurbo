@@ -784,7 +784,7 @@ FOUNDRY_BASE = "https://amanrai-test-resource.services.ai.azure.com/anthropic"
 FOUNDRY_MODEL = "azure_ai/claude-sonnet-4-6"
 
 
-@unittest.skipUnless(FOUNDRY_KEY, "ANTHROPIC_FOUNDRY_API_KEY not set")
+@unittest.skipUnless(FOUNDRY_KEY and os.getenv("MPT_RUN_LIVE_TESTS") == "1", "live provider test is opt-in and requires credentials")
 class TestLiteLLMLiveIntegration(unittest.TestCase):
     def setUp(self):
         self.original_app_config = dict(config.app)

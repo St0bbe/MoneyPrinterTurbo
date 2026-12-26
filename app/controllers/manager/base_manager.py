@@ -10,6 +10,8 @@ class TaskQueueFullError(ValueError):
 
 class TaskManager:
     def __init__(self, max_concurrent_tasks: int, max_queued_tasks: int = 100):
+        if max_concurrent_tasks < 1 or max_queued_tasks < 0:
+            raise ValueError("invalid task concurrency or queue limit")
         self.max_concurrent_tasks = max_concurrent_tasks
         self.max_queued_tasks = max_queued_tasks
         self.current_tasks = 0
@@ -47,32 +49,43 @@ class TaskManager:
         thread = threading.Thread(
             target=self.run_task, args=(func, *args), kwargs=kwargs
         )
-        thread.start()
+        # Reserve a slot before starting the worker, while the caller holds lock.
+        self.current_tasks += 1
+        try:
+            thread.start()
+        except Exception:
+            self.current_tasks -= 1
+            raise
 
     def run_task(self, func: Callable, *args: Any, **kwargs: Any):
         try:
-            with self.lock:
-                self.current_tasks += 1
             func(*args, **kwargs)  # call the function here, passing *args and **kwargs.
         finally:
             self.task_done()
 
+    def _check_queue_locked(self):
+        if (
+            self.current_tasks < self.max_concurrent_tasks
+            and not self.is_queue_empty()
+        ):
+            task_info = self.dequeue()
+            if task_info is not None:
+                self.execute_task(
+                    task_info["func"],
+                    *task_info.get("args", ()),
+                    **task_info.get("kwargs", {}),
+                )
+
     def check_queue(self):
         with self.lock:
-            if (
-                self.current_tasks < self.max_concurrent_tasks
-                and not self.is_queue_empty()
-            ):
-                task_info = self.dequeue()
-                func = task_info["func"]
-                args = task_info.get("args", ())
-                kwargs = task_info.get("kwargs", {})
-                self.execute_task(func, *args, **kwargs)
+            self._check_queue_locked()
 
     def task_done(self):
         with self.lock:
             self.current_tasks -= 1
-        self.check_queue()
+            # Dispatch a waiting task before allowing a newly submitted task to
+            # take the released slot.
+            self._check_queue_locked()
 
     def enqueue(self, task: Dict):
         raise NotImplementedError()

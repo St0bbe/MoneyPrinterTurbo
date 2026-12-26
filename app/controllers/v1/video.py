@@ -1,12 +1,13 @@
-import glob
 import os
 import pathlib
 import shutil
+import tempfile
+from urllib.parse import quote
 from typing import Union
 
 from fastapi import BackgroundTasks, Depends, Path, Query, Request, UploadFile
 from fastapi.params import File
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from loguru import logger
 
 from app.config import config
@@ -15,6 +16,7 @@ from app.controllers.manager.base_manager import TaskQueueFullError
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.controllers.manager.redis_manager import RedisTaskManager
 from app.controllers.v1.base import new_router
+from app.models import const
 from app.models.exception import HttpException
 from app.models.schema import (
     AudioRequest,
@@ -45,7 +47,8 @@ _redis_password = config.app.get("redis_password", None)
 _max_concurrent_tasks = config.app.get("max_concurrent_tasks", 5)
 _max_queued_tasks = config.app.get("max_queued_tasks", 100)
 
-redis_url = f"redis://:{_redis_password}@{_redis_host}:{_redis_port}/{_redis_db}"
+redis_auth = f":{quote(str(_redis_password), safe='')}@" if _redis_password else ""
+redis_url = f"redis://{redis_auth}{_redis_host}:{_redis_port}/{_redis_db}"
 # 根据配置选择合适的任务管理器
 if _enable_redis:
     task_manager = RedisTaskManager(
@@ -64,13 +67,45 @@ def _sanitize_upload_filename(filename: str, request_id: str) -> str:
     # 浏览器或客户端有时会附带目录信息，甚至可能夹带 ../ 这类穿越片段。
     # 这里只保留纯文件名，避免上传接口把文件写到目标目录之外。
     normalized_name = (filename or "").replace("\\", "/").split("/")[-1].strip()
-    if not normalized_name or normalized_name in {".", ".."}:
+    if (not normalized_name or normalized_name in {".", ".."}
+            or any(c in normalized_name for c in '<>:"|?*\x00')
+            or normalized_name.endswith((".", " "))):
         raise HttpException(
             task_id=request_id,
             status_code=400,
             message=f"{request_id}: invalid filename",
         )
     return normalized_name
+
+
+def _save_upload(file: UploadFile, directory: str, filename: str, request_id: str):
+    # Write in bounded chunks and atomically replace only after the upload succeeds.
+    try:
+        target = file_security.resolve_path_within_directory(
+            directory, filename, require_file=False
+        )
+        if os.path.islink(os.path.join(directory, filename)):
+            raise ValueError("symbolic links are not valid upload targets")
+    except ValueError:
+        raise HttpException(request_id, 403, "invalid upload path")
+    max_bytes = int(config.app.get("max_upload_size_mb", 500)) * 1024 * 1024
+    temporary = None
+    try:
+        file.file.seek(0)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as buffer:
+            temporary = buffer.name
+            size = 0
+            while chunk := file.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HttpException(request_id, 413, "file exceeds upload size limit")
+                buffer.write(chunk)
+        if size == 0:
+            raise HttpException(request_id, 400, "empty upload")
+        os.replace(temporary, target)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _resolve_path_within_directory(base_dir: str, unsafe_path: str, request_id: str) -> str:
@@ -106,7 +141,7 @@ def _task_file_to_uri(file: str, endpoint: str, task_dir: str, request_id: str) 
         return file
 
     relative_path = os.path.relpath(resolved_path, task_dir).replace("\\", "/")
-    uri_path = f"tasks/{relative_path}"
+    uri_path = f"tasks/{quote(relative_path, safe='/')}"
     if endpoint:
         return f"{endpoint.rstrip('/')}/{uri_path}"
     return f"/{uri_path}"
@@ -148,7 +183,7 @@ def create_task(
         }
         sm.state.update_task(task_id)
         task_manager.add_task(tm.start, task_id=task_id, params=body, stop_at=stop_at)
-        logger.success(f"Task created: {utils.to_json(task)}")
+        logger.success(f"Task created: {task_id}")
         return utils.get_response(200, task)
     except TaskQueueFullError as e:
         sm.state.delete_task(task_id)
@@ -159,12 +194,17 @@ def create_task(
             task_id=task_id, status_code=429, message=f"{request_id}: {str(e)}"
         )
     except ValueError as e:
+        sm.state.delete_task(task_id)
         raise HttpException(
             task_id=task_id, status_code=400, message=f"{request_id}: {str(e)}"
         )
+    except Exception:
+        sm.state.delete_task(task_id)
+        logger.exception(f"could not enqueue task: {task_id}")
+        raise HttpException(task_id, 503, "could not enqueue task")
 
 @router.get("/tasks", response_model=TaskQueryResponse, summary="Get all tasks")
-def get_all_tasks(request: Request, page: int = Query(1, ge=1), page_size: int = Query(10, ge=1)):
+def get_all_tasks(request: Request, page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100)):
     tasks, total = sm.state.get_all_tasks(page, page_size)
 
     response = {
@@ -182,7 +222,7 @@ def get_all_tasks(request: Request, page: int = Query(1, ge=1), page_size: int =
 )
 def get_task(
     request: Request,
-    task_id: str = Path(..., description="Task ID"),
+    task_id: str = Path(..., description="Task ID", pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"),
     query: TaskQueryRequest = Depends(),
 ):
     request_id = base.get_task_id(request)
@@ -214,17 +254,26 @@ def get_task(
     response_model=TaskDeletionResponse,
     summary="Delete a generated short video task",
 )
-def delete_video(request: Request, task_id: str = Path(..., description="Task ID")):
+def delete_video(request: Request, task_id: str = Path(..., description="Task ID", pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")):
     request_id = base.get_task_id(request)
     task = sm.state.get_task(task_id)
     if task:
+        if task["state"] == const.TASK_STATE_PROCESSING:
+            raise HttpException(task_id, 409, "cannot delete a task while it is processing")
         tasks_dir = utils.task_dir()
-        current_task_dir = os.path.join(tasks_dir, task_id)
+        try:
+            current_task_dir = file_security.resolve_path_within_directory(
+                tasks_dir, task_id, require_file=False
+            )
+        except ValueError:
+            raise HttpException(task_id, 403, "invalid task path")
+        if current_task_dir == os.path.realpath(tasks_dir):
+            raise HttpException(task_id, 403, "invalid task path")
         if os.path.exists(current_task_dir):
             shutil.rmtree(current_task_dir)
 
         sm.state.delete_task(task_id)
-        logger.success(f"video deleted: {utils.to_json(task)}")
+        logger.success(f"video deleted: {task_id}")
         return utils.get_response(200)
 
     raise HttpException(
@@ -236,9 +285,13 @@ def delete_video(request: Request, task_id: str = Path(..., description="Task ID
     "/musics", response_model=BgmRetrieveResponse, summary="Retrieve local BGM files"
 )
 def get_bgm_list(request: Request):
-    suffix = "*.mp3"
     song_dir = utils.song_dir()
-    files = glob.glob(os.path.join(song_dir, suffix))
+    files = sorted(
+        os.path.join(song_dir, name) for name in os.listdir(song_dir)
+        if pathlib.Path(name).suffix.lower() == ".mp3"
+        and os.path.isfile(os.path.join(song_dir, name))
+        and not os.path.islink(os.path.join(song_dir, name))
+    )
     bgm_list = []
     for file in files:
         filename = os.path.basename(file)
@@ -264,14 +317,9 @@ def upload_bgm_file(request: Request, file: UploadFile = File(...)):
     request_id = base.get_task_id(request)
     safe_filename = _sanitize_upload_filename(file.filename, request_id)
     # check file ext
-    if safe_filename.lower().endswith("mp3"):
+    if pathlib.Path(safe_filename).suffix.lower() == ".mp3":
         song_dir = utils.song_dir()
-        save_path = os.path.join(song_dir, safe_filename)
-        # save file
-        with open(save_path, "wb+") as buffer:
-            # If the file already exists, it will be overwritten
-            file.file.seek(0)
-            buffer.write(file.file.read())
+        _save_upload(file, song_dir, safe_filename, request_id)
         response = {"file": safe_filename}
         return utils.get_response(200, response)
 
@@ -283,11 +331,13 @@ def upload_bgm_file(request: Request, file: UploadFile = File(...)):
     "/video_materials", response_model=VideoMaterialRetrieveResponse, summary="Retrieve local video materials"
 )
 def get_video_materials_list(request: Request):
-    allowed_suffixes = ("mp4", "mov", "avi", "flv", "mkv", "jpg", "jpeg", "png")
+    allowed_suffixes = (".mp4", ".mov", ".avi", ".flv", ".mkv", ".webm", ".jpg", ".jpeg", ".png", ".bmp")
     local_videos_dir = utils.storage_dir("local_videos", create=True)
     files = []
-    for suffix in allowed_suffixes:
-        files.extend(glob.glob(os.path.join(local_videos_dir, f"*.{suffix}")))
+    for filename in os.listdir(local_videos_dir):
+        file_path = os.path.join(local_videos_dir, filename)
+        if pathlib.Path(filename).suffix.lower() in allowed_suffixes and os.path.isfile(file_path) and not os.path.islink(file_path):
+            files.append(file_path)
     # 文件系统枚举顺序不稳定，直接返回会导致“顺序拼接”在不同机器或不同
     # 时刻表现不一致。这里统一按文件名排序，至少保证服务端返回顺序可预测。
     files.sort(key=lambda file_path: os.path.basename(file_path).lower())
@@ -316,17 +366,12 @@ def upload_video_material_file(request: Request, file: UploadFile = File(...)):
     request_id = base.get_task_id(request)
     safe_filename = _sanitize_upload_filename(file.filename, request_id)
     # check file ext
-    allowed_suffixes = ("mp4", "mov", "avi", "flv", "mkv", "jpg", "jpeg", "png")
+    allowed_suffixes = (".mp4", ".mov", ".avi", ".flv", ".mkv", ".webm", ".jpg", ".jpeg", ".png", ".bmp")
     normalized_filename = safe_filename.lower()
     # 统一按小写扩展名校验，兼容 .MOV 这类大写后缀文件。
-    if normalized_filename.endswith(allowed_suffixes):
+    if pathlib.Path(normalized_filename).suffix in allowed_suffixes:
         local_videos_dir = utils.storage_dir("local_videos", create=True)
-        save_path = os.path.join(local_videos_dir, safe_filename)
-        # save file
-        with open(save_path, "wb+") as buffer:
-            # If the file already exists, it will be overwritten
-            file.file.seek(0)
-            buffer.write(file.file.read())
+        _save_upload(file, local_videos_dir, safe_filename, request_id)
         response = {"file": safe_filename}
         return utils.get_response(200, response)
 
@@ -339,42 +384,9 @@ async def stream_video(request: Request, file_path: str):
     request_id = base.get_task_id(request)
     tasks_dir = utils.task_dir()
     video_path = _resolve_path_within_directory(tasks_dir, file_path, request_id)
-    range_header = request.headers.get("Range")
-    video_size = os.path.getsize(video_path)
-    start, end = 0, video_size - 1
-
-    length = video_size
-    if range_header:
-        range_ = range_header.split("bytes=")[1]
-        start, end = [int(part) if part else None for part in range_.split("-")]
-        if start is None:
-            start = video_size - end
-            end = video_size - 1
-        if end is None:
-            end = video_size - 1
-        length = end - start + 1
-
-    def file_iterator(file_path, offset=0, bytes_to_read=None):
-        with open(file_path, "rb") as f:
-            f.seek(offset, os.SEEK_SET)
-            remaining = bytes_to_read or video_size
-            while remaining > 0:
-                bytes_to_read = min(4096, remaining)
-                data = f.read(bytes_to_read)
-                if not data:
-                    break
-                remaining -= len(data)
-                yield data
-
-    response = StreamingResponse(
-        file_iterator(video_path, start, length), media_type="video/mp4"
-    )
-    response.headers["Content-Range"] = f"bytes {start}-{end}/{video_size}"
-    response.headers["Accept-Ranges"] = "bytes"
-    response.headers["Content-Length"] = str(length)
-    response.status_code = 206  # Partial Content
-
-    return response
+    # FileResponse implements normal GET/HEAD and RFC-compliant byte ranges,
+    # including suffix ranges, invalid ranges and empty files.
+    return FileResponse(path=video_path, media_type="video/mp4")
 
 
 @router.get("/download/{file_path:path}")
@@ -391,10 +403,8 @@ async def download_video(request: Request, file_path: str):
     file_path = pathlib.Path(video_path)
     filename = file_path.stem
     extension = file_path.suffix
-    headers = {"Content-Disposition": f"attachment; filename={filename}{extension}"}
     return FileResponse(
         path=video_path,
-        headers=headers,
         filename=f"{filename}{extension}",
-        media_type=f"video/{extension[1:]}",
+
     )

@@ -17,6 +17,10 @@ You can run the tests using Python’s built-in `unittest` framework:
 # Run all tests
 python -m unittest discover -s test
 
+# Optional live provider tests (may use network and paid API credits)
+# PowerShell: $env:MPT_RUN_LIVE_TESTS = "1"
+# Linux/macOS: MPT_RUN_LIVE_TESTS=1 python -m unittest discover -s test
+
 # Run a specific test file
 python -m unittest test/services/test_video.py
 

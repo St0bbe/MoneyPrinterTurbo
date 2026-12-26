@@ -1,6 +1,7 @@
 import os
 import shutil
 import socket
+import tempfile
 
 import toml
 from loguru import logger
@@ -127,7 +128,7 @@ def get_default_ollama_base_url() -> str:
 def load_config():
     # fix: IsADirectoryError: [Errno 21] Is a directory: '/MoneyPrinterTurbo/config.toml'
     if os.path.isdir(config_file):
-        shutil.rmtree(config_file)
+        raise IsADirectoryError(f"{config_file} is a directory; replace it with a TOML file")
 
     if not os.path.isfile(config_file):
         example_file = f"{root_dir}/config.example.toml"
@@ -148,12 +149,21 @@ def load_config():
 
 
 def save_config():
-    with open(config_file, "w", encoding="utf-8") as f:
-        _cfg["app"] = app
-        _cfg["azure"] = azure
-        _cfg["siliconflow"] = siliconflow
-        _cfg["ui"] = ui
-        f.write(toml.dumps(_cfg))
+    _cfg["app"] = app
+    _cfg["azure"] = azure
+    _cfg["siliconflow"] = siliconflow
+    _cfg["ui"] = ui
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=root_dir, delete=False
+        ) as f:
+            temporary_path = f.name
+            f.write(toml.dumps(_cfg))
+        os.replace(temporary_path, config_file)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
 
 _cfg = load_config()
@@ -172,7 +182,7 @@ ui = _cfg.get(
 hostname = socket.gethostname()
 
 log_level = _cfg.get("log_level", "DEBUG")
-listen_host = _cfg.get("listen_host", "0.0.0.0")
+listen_host = os.getenv("MPT_API_HOST", _cfg.get("listen_host", "0.0.0.0" if is_running_in_container() else "127.0.0.1"))
 listen_port = _cfg.get("listen_port", 8080)
 project_name = _cfg.get("project_name", "MoneyPrinterTurbo")
 project_description = _cfg.get(

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -55,6 +55,16 @@ class TestMaterialTlsVerification(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertTrue(get.call_args.kwargs["verify"])
 
+    def test_pexels_accepts_compatible_non_exact_resolution(self):
+        config.app["pexels_api_keys"] = ["fake-key"]
+        response = SimpleNamespace(json=lambda: {"videos": [{"duration": 8, "video_files": [
+            {"width": 720, "height": 1280, "link": "https://example.com/portrait.mp4"},
+            {"width": 1920, "height": 1080, "link": "https://example.com/landscape.mp4"},
+        ]}]})
+        with patch("app.services.material.requests.get", return_value=response):
+            items = material.search_videos_pexels("test", minimum_duration=1)
+        self.assertEqual([item.url for item in items], ["https://example.com/portrait.mp4"])
+
     def test_search_pixabay_allows_explicit_tls_disable_for_proxy(self):
         """
         少数企业代理会使用自签证书。该场景必须显式配置关闭 TLS 校验，
@@ -90,7 +100,9 @@ class TestMaterialTlsVerification(unittest.TestCase):
         config.app.pop("tls_verify", None)
         config.proxy.clear()
 
-        fake_response = SimpleNamespace(content=b"fake-video")
+        fake_response = MagicMock()
+        fake_response.__enter__.return_value = fake_response
+        fake_response.iter_content.return_value = [b"fake-video"]
 
         class FakeVideoFileClip:
             duration = 1
@@ -98,6 +110,12 @@ class TestMaterialTlsVerification(unittest.TestCase):
 
             def __init__(self, path):
                 self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
 
             def close(self):
                 return None

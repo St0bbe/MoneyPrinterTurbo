@@ -19,11 +19,15 @@ class UploadPostService:
     API_BASE = "https://api.upload-post.com"
 
     def __init__(self):
-        self.api_key = config.app.get("upload_post_api_key", "")
-        self.username = config.app.get("upload_post_username", "")
-        self.enabled = config.app.get("upload_post_enabled", False)
-        self.platforms = config.app.get("upload_post_platforms", ["tiktok", "instagram"])
-        self.auto_upload = config.app.get("upload_post_auto_upload", False)
+        # Accept settings from old config.example.toml files that placed them under [ui].
+        def setting(name, default):
+            return config.app.get(name, config.ui.get(name, default))
+
+        self.api_key = setting("upload_post_api_key", "")
+        self.username = setting("upload_post_username", "")
+        self.enabled = setting("upload_post_enabled", False)
+        self.platforms = setting("upload_post_platforms", ["tiktok", "instagram"])
+        self.auto_upload = setting("upload_post_auto_upload", False)
 
     def is_configured(self) -> bool:
         """Check if Upload-Post is properly configured."""

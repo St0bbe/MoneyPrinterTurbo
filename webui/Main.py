@@ -111,6 +111,8 @@ support_locales = [
     "zh-TW",
     "de-DE",
     "en-US",
+    "pt-BR",
+    "pt-PT",
     "fr-FR",
     "vi-VN",
     "th-TH",
@@ -1192,11 +1194,11 @@ with right_panel:
             if config.app["pexels_api_keys"]:
                 st.write(tr("Current Keys:"))
                 for key in config.app["pexels_api_keys"]:
-                    st.code(key)
+                    st.code("••••" + key[-4:] if len(key) > 4 else "••••")
             else:
                 st.info(tr("No Pexels API Keys currently"))
 
-            new_key = st.text_input(tr("Add Pexels API Key"), key="pexels_new_key")
+            new_key = st.text_input(tr("Add Pexels API Key"), key="pexels_new_key", type="password")
             if st.button(tr("Add Pexels API Key")):
                 if new_key and new_key not in config.app["pexels_api_keys"]:
                     config.app["pexels_api_keys"].append(new_key)
@@ -1209,7 +1211,7 @@ with right_panel:
 
             if config.app["pexels_api_keys"]:
                 delete_key = st.selectbox(
-                    tr("Select Pexels API Key to delete"), config.app["pexels_api_keys"], key="pexels_delete_key"
+                    tr("Select Pexels API Key to delete"), config.app["pexels_api_keys"], key="pexels_delete_key", format_func=lambda key: "••••" + key[-4:] if len(key) > 4 else "••••"
                 )
                 if st.button(tr("Delete Selected Pexels API Key")):
                     config.app["pexels_api_keys"].remove(delete_key)
@@ -1222,11 +1224,11 @@ with right_panel:
             if config.app["pixabay_api_keys"]:
                 st.write(tr("Current Keys:"))
                 for key in config.app["pixabay_api_keys"]:
-                    st.code(key)
+                    st.code("••••" + key[-4:] if len(key) > 4 else "••••")
             else:
                 st.info(tr("No Pixabay API Keys currently"))
 
-            new_key = st.text_input(tr("Add Pixabay API Key"), key="pixabay_new_key")
+            new_key = st.text_input(tr("Add Pixabay API Key"), key="pixabay_new_key", type="password")
             if st.button(tr("Add Pixabay API Key")):
                 if new_key and new_key not in config.app["pixabay_api_keys"]:
                     config.app["pixabay_api_keys"].append(new_key)
@@ -1239,7 +1241,7 @@ with right_panel:
 
             if config.app["pixabay_api_keys"]:
                 delete_key = st.selectbox(
-                    tr("Select Pixabay API Key to delete"), config.app["pixabay_api_keys"], key="pixabay_delete_key"
+                    tr("Select Pixabay API Key to delete"), config.app["pixabay_api_keys"], key="pixabay_delete_key", format_func=lambda key: "••••" + key[-4:] if len(key) > 4 else "••••"
                 )
                 if st.button(tr("Delete Selected Pixabay API Key")):
                     config.app["pixabay_api_keys"].remove(delete_key)
@@ -1287,7 +1289,8 @@ if start_button:
         params.video_materials = []
         persisted_local_materials = []
         for file in uploaded_files:
-            file_path = os.path.join(local_videos_dir, f"{file.file_id}_{file.name}")
+            extension = os.path.splitext(file.name)[1].lower()
+            file_path = os.path.join(local_videos_dir, f"{uuid4().hex}{extension}")
             with open(file_path, "wb") as f:
                 f.write(file.getbuffer())
                 m = MaterialInfo()
@@ -1324,14 +1327,17 @@ if start_button:
             log_records.append(msg)
             st.code("\n".join(log_records))
 
-    logger.add(log_received)
+    log_handler_id = logger.add(log_received)
 
     st.toast(tr("Generating Video"))
     logger.info(tr("Start Generating Video"))
     logger.info(utils.to_json(params))
     scroll_to_bottom()
 
-    result = tm.start(task_id=task_id, params=params)
+    try:
+        result = tm.start(task_id=task_id, params=params)
+    finally:
+        logger.remove(log_handler_id)
     if not result or "videos" not in result:
         st.error(tr("Video Generation Failed"))
         logger.error(tr("Video Generation Failed"))
